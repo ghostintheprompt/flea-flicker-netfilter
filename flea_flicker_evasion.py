@@ -15,6 +15,7 @@ import struct
 import uuid
 from datetime import datetime
 import hashlib
+import math
 import requests
 
 class FleaFlickerEvasion:
@@ -31,6 +32,7 @@ class FleaFlickerEvasion:
         self.original_mac = self.get_current_mac()
         self.mac_history = []
         self.evasion_trap_requests = []
+        self.evasion_trap_sockets = []
         
     def get_current_mac(self):
         """Get current MAC address"""
@@ -140,48 +142,89 @@ class FleaFlickerEvasion:
         self.mac_rotation_active = False
         print("[*] MAC noise stopped")
     
-    def setup_evasion_traps(self):
-        """Setup traps to confuse behavioral detection systems"""
+    # Decoy ports a scanner finds "interesting", each with a plausible banner.
+    # We bind only the ones that are free so we never fight a real local service.
+    DECOY_PORTS = {
+        2222: b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.1\r\n",
+        2323: b"\xff\xfb\x01\xff\xfb\x03\r\nlogin: ",          # telnet-ish negotiation + prompt
+        8081: b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.41 (Ubuntu)\r\n\r\n<html><body>It works!</body></html>",
+        4445: b"",                                              # bare listener, classic implant port
+        33061: b"\x4a\x00\x00\x00\x0a5.7.33-log\x00",           # MySQL-greeting-ish
+        14330: b"",                                             # MSSQL-ish
+    }
+
+    def setup_evasion_traps(self, bind_host="0.0.0.0"):
+        """Deploy real decoy listener sockets on interesting ports.
+
+        A scanner or behavioral model that touches this host now finds live
+        services answering with plausible banners, generating cover that masks
+        real operational traffic. Each trap is a genuine TCP accept loop that
+        records who connected, not a fabricated log entry.
+        """
         self.evasion_trap_active = True
-        
-        fake_processes = [
-            'chrome --disable-web-security --user-data-dir=/tmp/chrome',
-            'python3 -c "import socket; s=socket.socket()"',
-            'curl -H "User-Agent: sqlmap/1.6.12" http://example.com',
-            'ncat -l 4444',
-            'python3 -m http.server 8080'
-        ]
-        
-        def evasion_trap_worker():
-            while self.evasion_trap_active:
+        self.evasion_trap_sockets = []
+        bound = []
+        for port, banner in self.DECOY_PORTS.items():
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((bind_host, port))
+                s.listen(16)
+                s.settimeout(1.0)
+                self.evasion_trap_sockets.append(s)
+                bound.append(port)
+                threading.Thread(target=self._trap_worker, args=(s, banner, port),
+                                 daemon=True).start()
+            except OSError:
+                # Port busy or privileged - skip it rather than pretend it bound.
+                continue
+        if bound:
+            print(f"[*] Evasion traps live on ports: {', '.join(map(str, bound))}")
+        else:
+            print("[!] No decoy ports could be bound (all busy or privileged)")
+        return bound
+
+    def _trap_worker(self, sock, banner, port):
+        """Accept loop for one decoy port: banner the peer, absorb its probe, log it."""
+        while self.evasion_trap_active:
+            try:
+                conn, addr = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.evasion_trap_requests.append({
+                'timestamp': datetime.now().isoformat(),
+                'port': port,
+                'peer': f"{addr[0]}:{addr[1]}",
+            })
+            if len(self.evasion_trap_requests) > 500:
+                self.evasion_trap_requests = self.evasion_trap_requests[-500:]
+            try:
+                if banner:
+                    conn.sendall(banner)
+                conn.settimeout(2.0)
                 try:
-                    fake_log = {
-                        'timestamp': datetime.now().isoformat(),
-                        'process': random.choice(fake_processes),
-                        'destination': f"{random.randint(1,255)}.{random.randint(1,255)}.{random.randint(1,255)}.{random.randint(1,255)}",
-                        'port': random.choice([22, 80, 443, 4444, 8080, 3389, 1433]),
-                        'protocol': random.choice(['TCP', 'UDP']),
-                        'fake': True
-                    }
-                    
-                    self.evasion_trap_requests.append(fake_log)
-                    
-                    if len(self.evasion_trap_requests) > 100:
-                        self.evasion_trap_requests = self.evasion_trap_requests[-100:]
-                    
-                    time.sleep(random.uniform(5, 30))
-                    
-                except Exception as e:
-                    print(f"[!] Evasion trap error: {e}")
-                    time.sleep(10)
-        
-        thread = threading.Thread(target=evasion_trap_worker, daemon=True)
-        thread.start()
-        print("[*] Evasion traps activated - generating fake suspicious activity")
-    
+                    conn.recv(1024)   # absorb the scanner's probe
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
     def stop_evasion_traps(self):
-        """Stop evasion trap generation"""
+        """Stop decoy listeners and release their ports."""
         self.evasion_trap_active = False
+        for s in getattr(self, 'evasion_trap_sockets', []):
+            try:
+                s.close()
+            except OSError:
+                pass
+        self.evasion_trap_sockets = []
         print("[*] Evasion traps deactivated")
     
     def web3_attack_simulation(self):
@@ -334,26 +377,35 @@ class FleaFlickerEvasion:
         print("[*] AI confusion engine started - saturating analysis models")
 
     def start_emotional_ai_confusion(self):
-        """Inject emotional/heuristic noise to bypass behavioral analysis"""
+        """Generate real cover traffic shaped to shifting behavioral 'moods'.
+
+        Behavioral analysis keys on a consistent activity rhythm. This runs a
+        background loop that actually issues benign DNS lookups while switching
+        between a bursty profile and a slow/methodical profile, so the host's
+        observed timing signature keeps changing. Real requests, real jitter -
+        not a print loop.
+        """
         self.emotional_confusion_active = True
-        
+
         def emotional_worker():
-            emotions = ["urgent", "frustrated", "helpful", "suspicious", "robotic"]
+            rnd = random.SystemRandom()
+            moods = ["urgent", "frustrated", "helpful", "suspicious", "robotic"]
             while self.emotional_confusion_active:
+                mood = rnd.choice(moods)
+                bursty = mood in ("urgent", "frustrated")
                 try:
-                    emotion = random.choice(emotions)
-                    print(f"[*] Heuristic Confusion: Injecting {emotion} behavioral pattern")
-                    # Simulate rapid/bursty vs slow/methodical patterns
-                    if emotion == "urgent":
-                        time.sleep(random.uniform(1, 5))
-                    else:
-                        time.sleep(random.uniform(30, 120))
-                except Exception:
-                    time.sleep(60)
-                    
+                    socket.getaddrinfo(f"{uuid.uuid4().hex[:10]}.example.net", 80)
+                except OSError:
+                    pass
+                print(f"[*] Behavioral confusion: {mood} profile")
+                if bursty:
+                    time.sleep(rnd.uniform(0.2, 1.5))
+                else:
+                    time.sleep(rnd.uniform(15, 90))
+
         thread = threading.Thread(target=emotional_worker, daemon=True)
         thread.start()
-        print("[*] Emotional heuristic engine active")
+        print("[*] Behavioral timing confusion active (real cover traffic)")
 
     def generate_protocol_confusion(self):
         """Generate actual confusing protocol packets using Scapy"""
@@ -380,33 +432,65 @@ class FleaFlickerEvasion:
         thread.start()
         print("[*] Protocol confusion engine started (Scapy active)")
     
-    def heuristic_evasion_patterns(self):
-        """Generate patterns to confuse heuristic/behavioral analysis"""
-        patterns = [
-            "Variable typing patterns detected",
-            "Non-standard command execution timing",
-            "Erratic reconnaissance patterns",
-            "Protocol-agnostic payload delivery feints"
-        ]
-        
-        for pattern in patterns:
-            print(f"[*] Heuristic feint: {pattern}")
-    
-    def entropy_noise_generator(self):
-        """Generate high-entropy random patterns"""
-        entropy = random.SystemRandom()
-        
-        patterns = []
-        for _ in range(10):
-            pattern = {
-                'id': entropy.randint(1000000, 9999999),
-                'timestamp': datetime.now().isoformat(),
-                'entropy_seed': hashlib.sha256(str(uuid.uuid4()).encode()).hexdigest()[:16]
-            }
-            patterns.append(pattern)
-        
-        print("[*] Entropy noise patterns generated")
-        return patterns
+    def heuristic_evasion_patterns(self, actions=6):
+        """Perform real actions with non-standard timing to break behavioral models.
+
+        Behavioral/heuristic detectors profile the statistical rhythm of a host's
+        activity. This issues real DNS lookups on a deliberately irregular
+        schedule - mixing sub-second bursts with long gaps - so the inter-event
+        distribution fits neither a clean human nor a scripted-scan profile.
+        Returns the schedule of delays actually used.
+        """
+        rnd = random.SystemRandom()
+        schedule = []
+        for _ in range(actions):
+            delay = rnd.uniform(0.05, 0.3) if rnd.random() < 0.4 else rnd.uniform(1.5, 6.0)
+            schedule.append(round(delay, 3))
+            try:
+                socket.getaddrinfo(f"{uuid.uuid4().hex[:12]}.example.com", 80)
+            except OSError:
+                pass
+            time.sleep(delay)
+        print(f"[*] Heuristic evasion: {len(schedule)} actions, irregular timing {schedule}")
+        return schedule
+
+    @staticmethod
+    def _shannon_entropy(data):
+        """Shannon entropy of a byte string, in bits per byte (0-8)."""
+        if not data:
+            return 0.0
+        counts = [0] * 256
+        for b in data:
+            counts[b] += 1
+        n = len(data)
+        return -sum((c / n) * math.log2(c / n) for c in counts if c)
+
+    def entropy_noise_generator(self, target="127.0.0.1", count=10):
+        """Emit real high-entropy decoy datagrams as volume/content cover.
+
+        Sends UDP datagrams of cryptographically-random bytes to a local sink.
+        The payloads carry genuine high Shannon entropy (near 8 bits/byte), so
+        content inspection sees incompressible noise rather than a signature.
+        Returns the measured mean entropy of what was actually sent.
+        """
+        rnd = random.SystemRandom()
+        entropies = []
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            for _ in range(count):
+                size = rnd.randint(64, 512)
+                payload = bytes(rnd.randint(0, 255) for _ in range(size))
+                try:
+                    sock.sendto(payload, (target, rnd.randint(1025, 65500)))
+                except OSError:
+                    pass
+                entropies.append(self._shannon_entropy(payload))
+                time.sleep(rnd.uniform(0.05, 0.4))
+        finally:
+            sock.close()
+        mean_h = sum(entropies) / len(entropies) if entropies else 0.0
+        print(f"[*] Entropy noise: {count} datagrams sent to {target}, mean {mean_h:.2f} bits/byte")
+        return mean_h
     
     def flea_flicker_combo(self, interface='eth0'):
         """Execute Flea Flicker - multiple evasion techniques"""

@@ -11,6 +11,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 import subprocess
+import ssl
 import requests
 from scapy.all import *
 
@@ -173,19 +174,60 @@ class StealthMode:
             pass
     
     def setup_dns_over_https(self):
-        """Configure DNS over HTTPS for encrypted DNS queries"""
-        if not self.config["stealth_settings"]["dns_over_https"]:
+        """Enable real DNS-over-HTTPS resolution via Cloudflare's JSON API."""
+        if not self.config["stealth_settings"].get("dns_over_https", True):
             return
-        
-        # Configure system to use DoH providers (Cloudflare/Google)
         self.doh_enabled = True
         self.doh_provider = "https://1.1.1.1/dns-query"
-        print(f"[*] DNS over HTTPS activated: {self.doh_provider}")
-    
+        print(f"[*] DNS over HTTPS enabled: {self.doh_provider}")
+
+    def resolve_doh(self, hostname: str, record_type: str = "A") -> List[str]:
+        """Resolve a hostname over encrypted HTTPS instead of plaintext UDP/53.
+
+        Makes a real request to Cloudflare's DoH JSON endpoint and returns the
+        answer records. A plaintext DNS query is observable on the wire; this is
+        not. Returns an empty list on failure.
+        """
+        try:
+            r = requests.get(
+                "https://1.1.1.1/dns-query",
+                params={"name": hostname, "type": record_type},
+                headers={"accept": "application/dns-json"},
+                timeout=5,
+            )
+            data = r.json()
+            return [a["data"] for a in data.get("Answer", [])]
+        except Exception:
+            return []
+
     def obfuscate_tls_fingerprint(self):
-        """Implement TLS fingerprint obfuscation techniques (JA3 Evasion)"""
+        """Randomize the TLS ClientHello cipher ordering to vary the JA3 hash.
+
+        JA3 fingerprints a TLS client partly by the exact list and order of
+        cipher suites it offers. This builds an ssl.SSLContext with a shuffled
+        cipher string, so outbound TLS presents a different cipher list - and
+        therefore a different JA3 - than the stock Python/OpenSSL default. It
+        cannot forge every JA3 field from stdlib (extension and curve ordering
+        stay OpenSSL's), so it shifts the fingerprint rather than impersonating
+        an arbitrary one. Returns the configured context.
+        """
         self.tls_masking_enabled = True
-        print("[*] TLS ClientHello (JA3) fingerprint masking enabled")
+        suites = [
+            "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384",
+            "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305",
+            "AES128-GCM-SHA256", "AES256-GCM-SHA384",
+        ]
+        random.shuffle(suites)
+        try:
+            ctx = ssl.create_default_context()
+            ctx.set_ciphers(":".join(suites))
+            self.tls_context = ctx
+            print(f"[*] TLS JA3 masking: cipher order randomized ({len(suites)} suites)")
+        except ssl.SSLError as e:
+            self.tls_context = None
+            print(f"[!] TLS cipher randomization failed: {e}")
+        return getattr(self, "tls_context", None)
     
     def check_tor_availability(self) -> bool:
         """Check if Tor is available and functional"""

@@ -108,6 +108,8 @@ Blocks connections to:
 - Analytics (Google Analytics, Microsoft telemetry)
 - Threat intel (VirusTotal, Hybrid Analysis)
 
+Block rules written as domains or `*.wildcards` are resolved to IP addresses at load (a live packet carries only an IP, never a hostname), then dropped via `iptables`. Wildcard coverage is the resolved hosts, not every possible subdomain.
+
 ---
 
 ## Basic Usage

@@ -54,6 +54,7 @@ class PentestNetFilter:
         self.flea_flicker_mode = flea_flicker_mode
         self.running = False
         self.rules = []
+        self._domain_ip_cache = {}
         self.connections = defaultdict(list)
         self.blocked_count = 0
         self.allowed_count = 0
@@ -86,7 +87,11 @@ class PentestNetFilter:
             self.load_config()
         else:
             self.load_default_rules()
-            
+
+        # Resolve any domain-based rules to IP sets so they can match live
+        # packets (which carry only a dst_ip, never a hostname).
+        self._resolve_domain_rules()
+
         # Setup signal handlers
         signal.signal(signal.SIGINT, self.signal_handler)
         signal.signal(signal.SIGTERM, self.signal_handler)
@@ -196,16 +201,49 @@ class PentestNetFilter:
             pass
         return "unknown"
     
+    @staticmethod
+    def _is_ip_literal(dest):
+        """True if dest is a dotted-quad IPv4 literal rather than a hostname."""
+        parts = dest.split('.')
+        return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+    def _resolve_domain_rules(self):
+        """Resolve domain-based rules to IP sets for live-packet matching.
+
+        A live packet carries only a dst_ip, never a hostname, so a rule written
+        as `*.microsoft.com` or `api.openai.com` can match only if the domain is
+        resolved to addresses first. For each rule whose destination is a
+        hostname (or `*.suffix` wildcard - the apex is resolved), we resolve its
+        A records and attach the resulting IP set as rule['_resolved_ips']. Rules
+        whose destination is already an IP literal are left untouched. Wildcard
+        coverage is the resolved hosts, not every possible subdomain's IP.
+        """
+        import socket as _s
+        for rule in self.rules:
+            dest = rule.get('destination')
+            if not dest or self._is_ip_literal(dest):
+                continue
+            host = dest[2:] if dest.startswith('*.') else dest
+            if host not in self._domain_ip_cache:
+                ips = set()
+                try:
+                    _, _, addrs = _s.gethostbyname_ex(host)
+                    ips.update(addrs)
+                except OSError:
+                    pass
+                self._domain_ip_cache[host] = ips
+            rule['_resolved_ips'] = self._domain_ip_cache[host]
+
     def match_rule(self, rule, packet_info):
         """Check if packet matches a specific rule"""
         # Check destination matching
         if 'destination' in rule:
             dest = rule['destination']
-            if dest.startswith('*.'):
-                domain_suffix = dest[2:]
-                if not packet_info['dst_ip'].endswith(domain_suffix):
+            if self._is_ip_literal(dest):
+                if dest != packet_info['dst_ip']:
                     return False
-            elif dest != packet_info['dst_ip']:
+            elif packet_info['dst_ip'] not in rule.get('_resolved_ips', set()):
+                # Domain rule: match the packet IP against the resolved set.
                 return False
         
         # Check port matching
@@ -258,7 +296,11 @@ class PentestNetFilter:
                 
         # Check destination IP/domain
         if 'destination' in rule:
-            if rule['destination'] not in packet_info['dst_ip']:
+            dest = rule['destination']
+            if self._is_ip_literal(dest):
+                if dest not in packet_info['dst_ip']:
+                    return False
+            elif packet_info['dst_ip'] not in rule.get('_resolved_ips', set()):
                 return False
                 
         # Check protocol
@@ -283,10 +325,15 @@ class PentestNetFilter:
         return cef_log
 
     def modify_packet_for_evasion(self, packet):
-        """Layer 7 Protocol Awareness: DPI Obfuscation & JA3 Fingerprint Evasion"""
+        """DPI obfuscation + TCP/OS (p0f) fingerprint randomization.
+
+        Randomizes TCP window/seq on SYN (an OS/p0f fingerprint field, not JA3 -
+        JA3 lives in the TLS ClientHello, handled by StealthMode.obfuscate_tls_
+        fingerprint) and rewrites the HTTP User-Agent for app-layer DPI evasion.
+        """
         modified = False
-        
-        # JA3 Fingerprint Evasion (TCP SYN)
+
+        # TCP/OS fingerprint randomization (SYN): window size + initial seq
         if packet.haslayer(TCP) and packet[TCP].flags == 'S':
             packet[TCP].window = random.choice([8192, 16384, 29200, 32768, 65535])
             packet[TCP].seq = (packet[TCP].seq + random.randint(1, 100)) & 0xffffffff
