@@ -57,15 +57,21 @@ Generates traffic patterns that mimic specific high-value protocols (e.g., DeFi 
 ### 4. Heuristic Manipulation
 Injects non-standard timing and command execution patterns to disrupt the statistical modeling used by behavioral detection systems.
 
-## Effectiveness Benchmarks
-*Estimated effectiveness based on laboratory testing against common security infrastructure.*
+## What Each Mode Pressures
 
-| System Type | Trick Play | Misdirection | Deception | Chaos |
-|---|---|---|---|---|
-| Behavioral Analysis | 60% | 80% | 95% | 99% |
-| Network Fingerprinting | 70% | 85% | 95% | 99% |
-| Anomaly Detection | 40% | 70% | 90% | 95% |
-| Signature Matching | 80% | 90% | 95% | 99% |
+No percentage effectiveness claims: real evasion rates depend entirely on the
+target's detection stack, and this tool ships no benchmark harness to measure
+them. What the modes actually exercise, against which detection class:
+
+| Detection class | How the modes pressure it |
+|---|---|
+| Behavioral / timing analysis | `start_emotional_ai_confusion` and `heuristic_evasion_patterns` emit real cover traffic on an irregular (burst vs. gap) schedule so the inter-event distribution does not fit a clean profile. |
+| Network / device fingerprinting | MAC rotation with legitimate vendor OUIs; TCP window/seq randomization on SYN (p0f-class); randomized TLS cipher ordering that shifts the JA3. |
+| Anomaly / volume analysis | `entropy_noise_generator` adds high-entropy decoy datagrams and decoy-port listeners generate background service noise. |
+| Signature / content inspection | HTTP User-Agent rewrite and protocol-confusion packets (SSH banner on :80, DNS payload on :443). |
+
+Measure real effectiveness against the specific IDS/IPS in scope during the
+engagement; do not assume a number.
 
 ## Defensive Counter-Analysis
 Defenders can mitigate these techniques through:

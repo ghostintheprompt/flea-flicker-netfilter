@@ -570,9 +570,9 @@ class PentestNetFilter:
         print(f"[*] Initializing Flea Flicker {mode.upper()} mode...")
         
         if mode == "basic":
-            # Basic MAC spoofing + AI confusion
+            # Basic MAC spoofing + behavioral timing confusion
             self.flea_flicker.change_mac_address()
-            self.flea_flicker.start_ai_confusion()
+            self.flea_flicker.start_emotional_ai_confusion()
             print("   [+] MAC spoofing activated")
             print("   [+] Evasion tactics enabled")
             
@@ -580,7 +580,7 @@ class PentestNetFilter:
             # Advanced MAC rotation + honeypots
             self.flea_flicker.start_mac_rotation(interval=300)  # 5 minutes
             self.flea_flicker.deploy_ai_traps()
-            self.flea_flicker.start_ai_confusion()
+            self.flea_flicker.start_emotional_ai_confusion()
             print("   [+] MAC rotation every 5 minutes")
             print("   [+] Trap honeypots deployed")
             print("   [+] Advanced evasion tactics enabled")
@@ -591,7 +591,7 @@ class PentestNetFilter:
             self.flea_flicker.deploy_ai_traps()
             self.flea_flicker.start_web3_attacks()
             self.flea_flicker.start_mitm_feints()
-            self.flea_flicker.start_ai_confusion()
+            self.flea_flicker.start_emotional_ai_confusion()
             print("   [+] Rapid MAC rotation every 2 minutes")
             print("   [+] Trap honeypots with Web3 attacks active")
             print("   [+] MitM feint operations active")
@@ -605,7 +605,6 @@ class PentestNetFilter:
             self.flea_flicker.start_mitm_feints()
             self.flea_flicker.start_protocol_confusion()
             self.flea_flicker.start_emotional_ai_confusion()
-            self.flea_flicker.start_ai_confusion()
             print("   [!] CHAOS MODE: All experimental features active")
             print("   [+] Continuous MAC noise + rapid rotation")
             print("   [+] Full deception suite active")
