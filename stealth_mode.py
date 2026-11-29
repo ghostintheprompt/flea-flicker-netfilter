@@ -12,8 +12,15 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 import subprocess
 import ssl
-import requests
-from scapy.all import *
+try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
+    from scapy.all import *
+except ImportError:
+    pass
 
 class StealthMode:
     """Advanced stealth capabilities for detection evasion"""

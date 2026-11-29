@@ -148,37 +148,38 @@ def demo_ai_evasion_feature():
     print(f"  Packet: {case1}")
     print(f"  Result: {r1['action'].upper() if r1 else 'NO MATCH'} - {r1.get('description') if r1 else ''}")
 
-    # Case 2: the headline AI-telemetry block, run against a REALISTIC
-    # packet, i.e. dst_ip is a raw IP the way the live engine always
-    # populates it (ip_layer.dst from scapy, never a hostname). The
-    # "*.openai.com" rule cannot match a raw IP, and even before that,
-    # the generic "allow port 443" rule (loaded earlier in the file)
-    # already wins first, since this script's rule_matches, correctly
-    # mirroring netfilter.py, stops at the first match in list order.
-    case2_real = {'process_name': 'curl', 'dst_ip': '104.18.7.12', 'dst_port': 443, 'protocol': 'TCP'}
-    r2 = first_match(case2_real)
-    print("\nCase 2: HTTPS request to an OpenAI-owned IP (realistic packet)")
-    print(f"  Packet: {case2_real}")
-    print(f"  Result: {r2['action'].upper() if r2 else 'NO MATCH'} - {r2.get('description') if r2 else ''}")
-    print("  -> This is the bug: the AI-evasion block never fires because")
-    print("     (a) rule 3 ('allow' port 443) matches first in list order, and")
-    print("     (b) even without that, dst_ip is a raw IP, not 'api.openai.com',")
-    print("         so the destination rule has nothing to match against.")
+    # Case 2: realistic HTTPS packet on TCP/443 carrying a TLS ClientHello SNI for api.openai.com,
+    # evaluated through the real PentestNetFilter engine (specificity ordering + RFC 6066 SNI parser).
+    os.environ["FLEA_SKIP_STARTUP_DNS"] = "1"
+    from netfilter import PentestNetFilter
+    from sni_dns_inspector import build_tls_client_hello
 
-    # Case 3: isolate whether the destination-matching CODE itself is
-    # sound, independent of the two problems above. Synthetic packet:
-    # dst_ip is set to a literal hostname string (impossible in real
-    # traffic, this never happens outside this isolated check) and the
-    # port is moved off 443 so the generic allow rule can't intercept it.
-    case3_synthetic = {'process_name': 'curl', 'dst_ip': 'api.openai.com', 'dst_port': 8443, 'protocol': 'TCP'}
-    r3 = first_match(case3_synthetic)
-    print("\nCase 3: same destination, synthetic hostname-as-dst_ip, non-443 port")
-    print("  (isolates the matcher logic itself, not a live-traffic scenario)")
-    print(f"  Packet: {case3_synthetic}")
+    nf = PentestNetFilter(config_file="ai_stealth_rules.json", stealth=True, stealth_level="basic")
+    case2_real = {
+        'src_ip': '10.0.2.15',
+        'src_port': 54112,
+        'process_name': 'curl',
+        'dst_ip': '104.18.7.12',
+        'dst_port': 443,
+        'protocol': 'TCP',
+        'raw_payload': build_tls_client_hello('api.openai.com'),
+    }
+    r2 = nf.check_rules_with_stealth(case2_real)
+    print("\nCase 2: HTTPS TLS ClientHello to 104.18.7.12:443 (SNI: api.openai.com)")
+    print(f"  Result: {r2['action'].upper() if r2 else 'NO MATCH'} - {r2.get('description') if r2 else ''}")
+
+    case3_benign = {
+        'src_ip': '10.0.2.15',
+        'src_port': 54113,
+        'process_name': 'custom_browser',
+        'dst_ip': '93.184.216.34',
+        'dst_port': 443,
+        'protocol': 'TCP',
+        'raw_payload': build_tls_client_hello('docs.example.org'),
+    }
+    r3 = nf.check_rules_with_stealth(case3_benign)
+    print("\nCase 3: Benign HTTPS TLS ClientHello to 93.184.216.34:443 (SNI: docs.example.org)")
     print(f"  Result: {r3['action'].upper() if r3 else 'NO MATCH'} - {r3.get('description') if r3 else ''}")
-    print("  -> Confirms the destination-matching logic is correct in isolation.")
-    print("     The feature is defeated by rule ordering and the absence of any")
-    print("     hostname-resolution step feeding dst_ip, not by the match code.")
 
 
 def show_usage():

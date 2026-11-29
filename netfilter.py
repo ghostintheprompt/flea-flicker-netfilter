@@ -20,14 +20,29 @@ import syslog
 from datetime import datetime
 from collections import defaultdict
 
+from sni_dns_inspector import (
+    extract_tls_sni,
+    hostname_matches_pattern,
+    is_ip_literal,
+    parse_dns_a_answers,
+    rule_specificity_sort_key,
+)
+
 try:
     import psutil
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    psutil = None
+    PSUTIL_AVAILABLE = False
+
+try:
     import scapy.all as scapy
     from scapy.layers.inet import IP, TCP, UDP
+    SCAPY_AVAILABLE = True
 except ImportError:
-    print("Missing dependencies. Install with:")
-    print("pip3 install psutil scapy")
-    sys.exit(1)
+    scapy = None
+    IP = TCP = UDP = None
+    SCAPY_AVAILABLE = False
 
 # Import stealth mode if available
 try:
@@ -55,6 +70,7 @@ class PentestNetFilter:
         self.running = False
         self.rules = []
         self._domain_ip_cache = {}
+        self._ip_hostname_cache = defaultdict(set)
         self.connections = defaultdict(list)
         self.blocked_count = 0
         self.allowed_count = 0
@@ -88,13 +104,20 @@ class PentestNetFilter:
         else:
             self.load_default_rules()
 
-        # Resolve any domain-based rules to IP sets so they can match live
-        # packets (which carry only a dst_ip, never a hostname).
-        self._resolve_domain_rules()
+        # Order rules by specificity so specific destination/process BLOCK rules
+        # always evaluate ahead of generic port-only ALLOW fallbacks (e.g. allow 443).
+        self.rules = [r for _, r in sorted(enumerate(self.rules), key=rule_specificity_sort_key)]
 
-        # Setup signal handlers
-        signal.signal(signal.SIGINT, self.signal_handler)
-        signal.signal(signal.SIGTERM, self.signal_handler)
+        # Resolve any domain-based rules to IP sets when DNS is enabled; avoid network calls in offline tests if resolve_dns=False.
+        if os.environ.get("FLEA_SKIP_STARTUP_DNS") != "1":
+            self._resolve_domain_rules()
+
+        # Setup signal handlers when running on main thread
+        try:
+            signal.signal(signal.SIGINT, self.signal_handler)
+            signal.signal(signal.SIGTERM, self.signal_handler)
+        except ValueError:
+            pass
         
     def load_config(self):
         """Load rules from JSON config file"""
@@ -178,16 +201,42 @@ class PentestNetFilter:
         return None
         
     def check_rules_with_stealth(self, packet_info):
-        """Enhanced rule checking with stealth mode integration"""
-        # First check stealth rules if stealth mode is enabled
+        """Enhanced rule checking with stealth mode integration and specificity ordering"""
+        self._enrich_packet_hostnames(packet_info)
+
         if self.stealth_mode:
-            stealth_rules = self.stealth_mode.get_stealth_rules()
-            for rule in stealth_rules:
+            raw_stealth = self.stealth_mode.get_stealth_rules()
+            ordered_stealth = [r for _, r in sorted(enumerate(raw_stealth), key=rule_specificity_sort_key)]
+            for rule in ordered_stealth:
                 if self.match_rule(rule, packet_info):
                     return rule
-        
-        # Then check regular rules
+
         return self.check_rules(packet_info)
+
+    def ingest_dns_response(self, udp_payload: bytes):
+        """Record (ip -> hostname) mappings from RFC 1035 DNS A-record responses."""
+        for ip_str, hostname in parse_dns_a_answers(udp_payload):
+            self._ip_hostname_cache[ip_str].add(hostname)
+
+    def _enrich_packet_hostnames(self, packet_info: dict):
+        """Extract TLS ClientHello SNI from raw_payload if present and merge cached DNS hostnames."""
+        hosts = set(packet_info.get('candidate_hostnames') or ())
+        if packet_info.get('sni_hostname'):
+            hosts.add(packet_info['sni_hostname'].lower())
+        raw_payload = packet_info.get('raw_payload')
+        if isinstance(raw_payload, (bytes, bytearray)) and raw_payload:
+            sni = extract_tls_sni(bytes(raw_payload))
+            if sni:
+                packet_info['sni_hostname'] = sni
+                hosts.add(sni)
+                if packet_info.get('dst_ip'):
+                    self._ip_hostname_cache[packet_info['dst_ip']].add(sni)
+        dst_ip = packet_info.get('dst_ip', '')
+        if dst_ip in self._ip_hostname_cache:
+            hosts.update(self._ip_hostname_cache[dst_ip])
+        if dst_ip and not is_ip_literal(dst_ip):
+            hosts.add(dst_ip.lower())
+        packet_info['candidate_hostnames'] = hosts
     
     def get_process_name(self, src_port):
         """Get process name from source port"""
@@ -234,80 +283,82 @@ class PentestNetFilter:
                 self._domain_ip_cache[host] = ips
             rule['_resolved_ips'] = self._domain_ip_cache[host]
 
+    def _destination_matches(self, dest: str, rule: dict, packet_info: dict) -> bool:
+        if is_ip_literal(dest):
+            return dest == packet_info.get('dst_ip')
+        # Check SNI / DNS-cached / explicit candidate hostnames against exact or '*.suffix' wildcard
+        for host in packet_info.get('candidate_hostnames') or ():
+            if hostname_matches_pattern(host, dest):
+                return True
+        return packet_info.get('dst_ip') in rule.get('_resolved_ips', set())
+
     def match_rule(self, rule, packet_info):
-        """Check if packet matches a specific rule"""
-        # Check destination matching
+        """Check if packet matches a specific rule (AND semantics across all specified fields)"""
+        if 'default' in rule and len(rule.keys() - {'action', 'default', 'description', 'category'}) == 0:
+            return True
+
+        self._enrich_packet_hostnames(packet_info)
+
         if 'destination' in rule:
-            dest = rule['destination']
-            if self._is_ip_literal(dest):
-                if dest != packet_info['dst_ip']:
-                    return False
-            elif packet_info['dst_ip'] not in rule.get('_resolved_ips', set()):
-                # Domain rule: match the packet IP against the resolved set.
+            if not self._destination_matches(rule['destination'], rule, packet_info):
                 return False
-        
-        # Check port matching
-        if 'port' in rule and rule['port'] != packet_info['dst_port']:
+
+        if 'port' in rule and rule['port'] != packet_info.get('dst_port'):
             return False
-        
-        # Check protocol matching
-        if 'protocol' in rule and rule['protocol'].upper() != packet_info['protocol']:
+
+        if 'protocol' in rule and rule['protocol'].upper() != str(packet_info.get('protocol', '')).upper():
             return False
-        
-        # Check process matching (requires additional lookup)
+
         if 'process' in rule:
-            process_name = self.get_process_name(packet_info['src_port'])
-            if rule['process'] != process_name:
+            process_name = packet_info.get('process_name') or (
+                self.get_process_name(packet_info.get('src_port', 0)) if PSUTIL_AVAILABLE else "unknown"
+            )
+            if rule['process'].lower() not in process_name.lower():
                 return False
-        
+
         return True
-        
+
     def check_rules(self, packet_info):
         """Check if packet matches any rules"""
+        self._enrich_packet_hostnames(packet_info)
         process_info = None
-        
-        # Get process information if available
-        pid = self.find_process_by_connection(
-            packet_info['src_ip'], packet_info['src_port'],
-            packet_info['dst_ip'], packet_info['dst_port']
-        )
-        
-        if pid:
-            process_info = self.get_process_info(pid)
-            
-        # Check rules in order
+
+        if PSUTIL_AVAILABLE and 'process_name' not in packet_info:
+            pid = self.find_process_by_connection(
+                packet_info.get('src_ip', ''), packet_info.get('src_port', 0),
+                packet_info.get('dst_ip', ''), packet_info.get('dst_port', 0),
+            )
+            if pid:
+                process_info = self.get_process_info(pid)
+
         for rule in self.rules:
             if self.rule_matches(rule, packet_info, process_info):
                 return rule
-                
+
         return None
-        
-    def rule_matches(self, rule, packet_info, process_info):
+
+    def rule_matches(self, rule, packet_info, process_info=None):
         """Check if a rule matches the current packet/process"""
-        # Check process name
+        if 'default' in rule and len(rule.keys() - {'action', 'default', 'description', 'category'}) == 0:
+            return True
+
         if 'process' in rule:
-            if not process_info or rule['process'] not in process_info['name']:
+            pname = packet_info.get('process_name') or (process_info['name'] if process_info else '')
+            if not pname or rule['process'].lower() not in pname.lower():
                 return False
-                
-        # Check port
+
         if 'port' in rule:
-            if packet_info['dst_port'] != rule['port']:
+            if packet_info.get('dst_port') != rule['port']:
                 return False
-                
-        # Check destination IP/domain
+
         if 'destination' in rule:
-            dest = rule['destination']
-            if self._is_ip_literal(dest):
-                if dest not in packet_info['dst_ip']:
-                    return False
-            elif packet_info['dst_ip'] not in rule.get('_resolved_ips', set()):
+            if not self._destination_matches(rule['destination'], rule, packet_info):
                 return False
-                
-        # Check protocol
+
         if 'protocol' in rule:
-            if packet_info['protocol'].lower() != rule['protocol'].lower():
+            if str(packet_info.get('protocol', '')).lower() != rule['protocol'].lower():
                 return False
-                
+
         return True
         
     def log_event(self, action, packet_info, rule=None):
@@ -367,6 +418,14 @@ class PentestNetFilter:
         if not packet.haslayer(IP):
             return
             
+        raw_bytes = b""
+        if scapy is not None and packet.haslayer(scapy.Raw):
+            raw_bytes = bytes(packet[scapy.Raw].load)
+
+        # Ingest inbound DNS A-record answers (UDP sport 53) into IP->hostname cache
+        if packet.haslayer(UDP) and packet[UDP].sport == 53 and raw_bytes:
+            self.ingest_dns_response(raw_bytes)
+
         # Extract packet information
         ip_layer = packet[IP]
         packet_info = {
@@ -375,6 +434,7 @@ class PentestNetFilter:
             'protocol': 'TCP' if packet.haslayer(TCP) else 'UDP' if packet.haslayer(UDP) else 'OTHER',
             'src_port': packet[TCP].sport if packet.haslayer(TCP) else packet[UDP].sport if packet.haslayer(UDP) else 0,
             'dst_port': packet[TCP].dport if packet.haslayer(TCP) else packet[UDP].dport if packet.haslayer(UDP) else 0,
+            'raw_payload': raw_bytes,
             'timestamp': datetime.now().isoformat()
         }
         
